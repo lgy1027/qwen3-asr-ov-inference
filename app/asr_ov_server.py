@@ -1,14 +1,4 @@
-"""Qwen3-ASR OpenVINO CPU server with an OpenAI transcription-compatible endpoint.
-
-OpenAI-compatible subset:
-  POST /v1/audio/transcriptions (multipart file; response_format=json|text)
-  GET  /v1/models
-
-Optional OpenAI fields default to automatic language detection, empty prompt,
-zero temperature, non-streaming, and JSON output. Unsupported non-default
-features return an OpenAI-shaped error instead of being silently fabricated.
-Legacy /asr and /transcribe routes retain the server's previous JSON contract.
-"""
+"""HTTP service for Qwen3-ASR inference."""
 import base64
 import io
 import json
@@ -29,10 +19,10 @@ from urllib.parse import urlparse
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 warnings.filterwarnings("ignore")
 
-import numpy as np  # noqa: E402
-import soundfile as sf  # noqa: E402
+import numpy as np
+import soundfile as sf
 
-from engine6 import Engine6  # noqa: E402
+from engine6 import Engine6
 
 MODEL_PATH = os.environ.get("ASR_MODEL", "/app/models")
 MODEL_ID = os.environ.get("ASR_MODEL_ID", "qwen3-asr-0.6b-ov")
@@ -174,15 +164,12 @@ class H(BaseHTTPRequestHandler):
         }})
 
     def _native_error(self, status, detail):
-        # Match FastAPI's HTTPException response shape used by native agi-asr.
         return self._send(status, {"detail": detail})
 
     def _request_body(self, is_openai, body, content_type):
         if content_type.lower().startswith("multipart/form-data"):
             return parse_multipart(body, content_type)
 
-        # Keep the old JSON/base64 request usable on the OpenAI route as an
-        # extension. file_path remains restricted to legacy endpoints.
         if "application/json" in content_type.lower():
             try:
                 payload = json.loads(body.decode("utf-8"))

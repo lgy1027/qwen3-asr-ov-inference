@@ -1,25 +1,4 @@
-"""engine6.py — 生产用 ASR 推理引擎（OpenVINO 有状态解码 + 批量 prefill/解码）。
-
-最终选型（均由 30 条标注集 CER 与端到端实测确定）
-------------------------------------------------
-* 图：**单张** `dec_v9_i8_emb`（int8 权重 + f32 激活），prefill 与 decode 共用。
-  单图 = 单份 KV/workspace，常驻内存最小；实测动态 batch 下 prefill 0.9s、decode
-  18ms/步（B=1）/ 8.6ms/序列（B=3），与专门特化的图相比不劣。
-* 激活量化（W8A8 / W8A8f）**不能**用于解码：会把日/韩识别退化成中韩混写、
-  甚至数字复读（ko4 单条 CER 1331%），全量 CER 15.7-15.8% 劣于生产 14.69%。
-  i8_emb 全量 CER **12.27%**，优于生产基线 14.69%。
-* 动态 batch 而不是按 batch 编译多图：实测动态 batch 的逐步耗时甚至更低
-  （B=1 13.6 vs 静态 13.9ms），而每张编译图首次推理会永久吃掉约 0.95GB
-  workspace（销毁也不归还），所以"图的数量"就是内存峰值的主因。
-* 批量 prefill + 锁步解码：多段按 Lmax 右填充、用 attention_mask 屏蔽填充区。
-  decode 吞吐从 18ms/步（单序列）降到 8.6ms/序列（B=3）。
-* 编解码内存：max_batch=4 时峰值约 2.5GB（容器限 4GiB=4.29GB，余量充足）。
-  实测交替 A/B：B=4 的 a300 为 28.9s，B=3 为 31.1s（1.08x）；B=5/6 反而更慢。
-  B=4 把 16 段分成 4 批（B=3 要 6 批），锁步空转更少。
-
-模块自包含：不 import asr_server / asr_engine / fastpipe2。后者在模块级构造生产
-Engine（610MB decoder + 一份重复 encoder + conv），一次 import 就白吃约 1.5GB。
-"""
+"""Qwen3-ASR OpenVINO inference engine."""
 
 import ctypes
 import gc
@@ -33,19 +12,11 @@ import onnxruntime as ort
 import openvino as ov
 import soundfile as sf
 
-# 容器版：所有资源相对 /app（可用 ASR_BASE 覆盖），无硬编码宿主路径、无 safetensors 依赖
 BASE = os.environ.get("ASR_BASE", os.path.dirname(os.path.abspath(__file__)))
 MD = os.environ.get("ASR_MODELS", f"{BASE}/models")
 ROOT = MD
-# 实测选型：prefill 与 decode 共用 dec_v9_i8_emb（int8 权重 + f32 激活）。
-# 30 条标注集全量 CER / 25s 段 prefill（均在填充 bug 修复后重测）：
-#   i8_emb 单图  **9.37%**  1126ms  ← 采用
-#   w8a8   + i8_emb  12.90%   498ms
-#   w8a8f  + i8_emb  13.06%   658ms
-# 注意：W8A8 系（激活也量化）会把日/韩识别退化成混写字或复读数字，不可用于解码。
 PF_XML = DEC_XML = f"{ROOT}/dec_v9_i8_emb/openvino_model.xml"
 CONV_XML = f"{ROOT}/conv_c23m/m.xml"
-# embedding 表已预提取为 npy（原 2.0GB safetensors 只用来读这一张表）
 EMBED_NPY = f"{MD}/embed.npy"
 VOCAB = 81234
 
@@ -77,7 +48,6 @@ def ort_session(path, threads=4):
     so.intra_op_num_threads = threads
     so.inter_op_num_threads = 1
     so.enable_cpu_mem_arena = False
-    # 关自旋：否则 encoder 之后第一个 OV 推理会多花约 270ms
     for k in ("session.intra_op.allow_spinning", "session.inter_op.allow_spinning"):
         so.add_session_config_entry(k, "0")
     return ort.InferenceSession(path, so, providers=["CPUExecutionProvider"])
@@ -206,7 +176,6 @@ class Engine6:
         self.cfg = {"INFERENCE_NUM_THREADS": threads}
         self.conv_cm = _core().compile_model(_core().read_model(conv_xml), "CPU", self.cfg)
         self.conv_req = self.conv_cm.create_infer_request()
-        # 编码器与 OV 图不并发，可吃更多线程：25s 段 505ms(4线程) → 440ms(6) → 425ms(8)
         self.enc = ort_session(f"{MD}/encoder.int8.onnx", enc_threads or threads)
         idmap = None
         try:
@@ -214,24 +183,15 @@ class Engine6:
         except FileNotFoundError:
             pass
         self.tok = TokLite(f"{MD}/tokenizer", idmap)
-        # 容器版：直接读预提取的 fp32 npy，去掉 safetensors 依赖与 2GB 原文件
         self.tab = np.load(EMBED_NPY)
-        self._g = {}          # IR 路径 -> (cm, req, core)；同 IR 只编一张图
+        self._g = {}
         self.max_batch = max_batch
         self.pf_xml, self.dec_xml = pf_xml, dec_xml
-        # 仅用于对照实验：True 时即使同一份 IR 也各编一张图（旧行为，多花约 0.97GB）
         self.split_graph = split_graph
         self.warmup()
 
-    # ---------- 图管理 ----------
     def _build(self, xml):
-        """一张图服务所有 batch。
-
-        实测（本机 OV 2026.4）：动态 batch 的逐步耗时 **不劣于** 静态特化
-        （B=1 13.6 vs 13.9ms，B=4 每序列 6.0ms），所以不需要按 batch 编译多张图。
-        这一点很关键——每张编译图在首次推理时会固定吃掉约 0.95GB workspace，
-        且销毁后不归还 OS，图的数量直接决定常驻内存。
-        """
+        """一张图服务所有 batch。"""
         c = ov.Core()
         m = c.read_model(xml)
         m.reshape({"inputs_embeds": ov.PartialShape([-1, -1, 1024]),
@@ -240,13 +200,7 @@ class Engine6:
         return cm, cm.create_infer_request(), c
 
     def graph(self, kind):
-        """按 **IR 路径** 缓存，而不是按用途。
-
-        pf_xml 与 dec_xml 指向同一份 IR 时（当前默认配置就是），两者共用同一张编译图。
-        这不只是省一次编译：实测每张图首次推理会一次性下沉约 0.97GB 权重副本
-        （IR 500MB → 约 2×，与序列长度无关，见 /tmp/mem_kv.py），
-        同构图各编一次就是白烧 0.97GB 常驻内存。
-        """
+        """按 **IR 路径** 缓存，而不是按用途。"""
         xml = self.pf_xml if kind == "pf" else self.dec_xml
         key = f"{kind}:{xml}" if self.split_graph else xml
         if key not in self._g:
@@ -264,7 +218,6 @@ class Engine6:
         s[1000:2000] = 0.01
         self.group([s] * self.max_batch, max_tok=2)
 
-    # ---------- encoder ----------
     def encode(self, x):
         t0 = time.perf_counter()
         f = logmel(x)[None]
@@ -283,18 +236,14 @@ class Engine6:
         embs, Ls, enc_t = [], [], []
         for s in segs:
             af, A, tc = self.encode(s)
-            e = self.tab[np.array(self.tok.prompt(A), dtype=np.int64)]   # 花式索引已拷贝
+            e = self.tab[np.array(self.tok.prompt(A), dtype=np.int64)]
             e[NPRE:NPRE + A] = af[0]
             embs.append(e)
             Ls.append(len(e))
             enc_t.append(tc)
         Lmax = max(Ls)
 
-        # ---- 批量 prefill（W8A8，数值可信）----
-        # **左填充**：lm_head 只算末位（Gather axis=1 取 -1，prefill 提速约 113ms），
-        # 所以批内每条序列的末位必须都是它自己的真实末位。右填充会让短段的末位落在
-        # 填充区，取到的 logits 无意义，首 token 常直接是停止符，整段不输出。
-        # 左填充下 padding 在 [0, Lmax-Ls)，末位天然对齐，且不必放弃末位切片。
+        # Left padding keeps the final prompt token aligned across the batch.
         emb = np.zeros((B, Lmax, 1024), dtype=np.float32)
         mask = np.zeros((B, Lmax), dtype=np.int64)
         posm = np.zeros((B, Lmax), dtype=np.int64)
@@ -312,24 +261,19 @@ class Engine6:
         t_pf = time.perf_counter() - t0
         cur = [int(x) for x in np.array(r[pf_cm.output(0)]).reshape(B, -1, VOCAB)[:, -1].argmax(1)]
 
-        # ---- KV：同图时状态本来就在 req 里，无需搬运 ----
         dc_cm, dc_req = self.graph("dec")
+        # Separate graphs need the prefill state copied into the decode request.
         if dc_req is not pf_req:
-            # 只有 prefill/decode 用不同 IR 时才需要交接（同批次同形状，直接赋值）
             dc_req.reset_state()
             dst = {s.name: s for s in dc_req.query_state()}
             for st in pf_req.query_state():
                 dst[st.name].state = st.state
         out0 = dc_cm.output(0)
 
-        # ---- 锁步解码 ----
         tab, stop = self.tab, self.tok.stop
         seqs = [[t] for t in cur]
         alive = [t not in stop for t in cur]
-        # 位置必须与 KV 的实际槽位对齐：prefill 后 state 的长度是 Lmax（短段在
-        # [Ls, Lmax) 有右填充），所以续解的 position 应从 Lmax 起算，而不是各自的 Ls。
-        # 用 Ls 时批内等长才碰巧正确；qiqiu1（51s→3 段不等长）实测 B=1/CER 18.9%、
-        # B=2/45.1%、B=3/53.9%，就是这里错位造成的。
+        # KV cache slots include padding, so decoding starts at Lmax.
         pos0 = [Lmax] * B
         steps, step = [], 0
         while any(alive) and step < max_tok:
@@ -372,23 +316,13 @@ class Engine6:
         x = to16k(x, sr)
         segs = split(x, seg_sec, 16000)
         B = B or self.max_batch
-        # 曾试过"单段且偏长时再切一半并行解码"：a25 从 3.26s 降到 2.96s，
-        # 但真实录音样本 CER 从 12.27% 恶化到 21.59%（en_real 41%），因为切点落在
-        # 语义中间会丢上下文。**不要**为了时延做这个切分。
         t0 = time.perf_counter()
-        # 按长度分桶再共批：真实录音常是"若干等长段 + 末尾一小段"，顺序切会让
-        # 短段与长段同批，Lmax 被长段拉长、短段整段右填充 —— 实测（30 条标注集）
-        # 这会让 zh_real 的 CER 从 25.60%(B=2) 升到 29.23%(B=3)。
-        # 排序后同批长度接近，批内 Lmax≈Ls，数值上回到接近单条的路径。
+        # Group similar lengths to reduce padding within each batch.
         order = sorted(range(len(segs)), key=lambda i: -len(segs[i]))
         got, t_enc, t_pf, t_dec, nsteps = {}, 0.0, 0.0, 0.0, 0
         for i in range(0, len(order), B):
             idx = order[i:i + B]
             out, pf, dt, ns, enc_t = self.group([segs[j] for j in idx])
-            # 每批解码结束后立刻把已释放的堆还给 OS（中位 12ms，相对每段秒级可忽略）。
-            # OV 内存池 + numpy 临时数组（emb/mask/logits）在 batch 间反复申请释放，
-            # glibc 默认攒着不归还，导致峰值随段数一路涨。实测 8 段真实音频：
-            # 峰值 HWM 3078MB->2751MB(-327MB)，稳态 2918MB->2479MB，延迟不变。
             trim()
             for j, t in zip(idx, out):
                 got[j] = t
