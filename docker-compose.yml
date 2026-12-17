@@ -1,0 +1,36 @@
+services:
+  asr:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: qwen3-asr-ov:inference
+    container_name: asr-ov-cpu
+    restart: unless-stopped
+    volumes:
+      - ./models:/app/models:ro
+    ports:
+      - "18104:18104"
+    environment:
+      ASR_BASE: /app
+      ASR_MODELS: /app/models
+      ASR_MODEL: /app/models
+      ASR_MODEL_ID: qwen3-asr-0.6b-ov
+      ASR_PORT: "18104"
+      ASR_THREADS: "4"
+      ASR_ENC_THREADS: "8"
+      ASR_SEG: "25"
+      ASR_MAX_BATCH: "4"
+      ASR_MAX_CONC: "4"
+      ASR_MAX_AUDIO_S: "300"
+      OMP_NUM_THREADS: "4"
+    # E核/全核范围根据目标机配置；本次维持全核0-13。
+    # cpuset: "4-7"
+    mem_limit: 4g
+    mem_reservation: 2g
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request;urllib.request.urlopen('http://127.0.0.1:18104/health',timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
