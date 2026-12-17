@@ -14,10 +14,12 @@
 from modelscope import snapshot_download
 snapshot_download(
     "liguoyu3564/qwen3-asr-ov-int8",
-    revision="63464b84c48c968256d267b2976542c0e2a4d4d0",
+    revision="master",
     local_dir="models",
 )
 ~~~
+
+下载后请按 models/SHA256SUMS.txt 核对模型文件，确认文件完整。
 
 随后执行
 
