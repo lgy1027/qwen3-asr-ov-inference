@@ -71,3 +71,7 @@ RTF 是处理时间与音频时长之比。CER 是字符错误率，WER 是词�
 - app/ 推理引擎和 HTTP 服务
 - Dockerfile 和 docker-compose.yml 部署配置
 - OPENAI_API.md 接口说明
+
+## 许可证
+
+服务源码使用 [MIT](LICENSE)。模型使用上游 Apache 2.0 许可，见 [模型仓库](https://modelscope.cn/models/liguoyu3564/qwen3-asr-ov-int8)和 [上游许可](licenses/QWEN-APACHE-2.0.txt)。
