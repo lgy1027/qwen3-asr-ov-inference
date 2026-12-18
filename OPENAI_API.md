@@ -62,9 +62,9 @@ curl -X POST 'http://localhost:18104/v1/audio/transcriptions' \
 
 `response_format=text` 时 body 是纯文本，仍会返回上述 `X-ASR-*` 诊断头。
 
-## 2. 裸机兼容 PCM 接口
+## 2. PCM 转写接口
 
-此路由用于把现有调用从裸机 `agi-asr` 切到 Docker ASR；它是自定义接口，不是 OpenAI 标准转写路由。
+此接口接收 JSON 格式的 Base64 PCM 音频，返回转写文本和请求信息。
 
 ```text
 POST /v1/asr
